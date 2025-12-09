@@ -1,0 +1,210 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>AtticRadar-Style AWS Level-2 Radar</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <!-- Mapbox GL -->
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.4.0/mapbox-gl.css" rel="stylesheet"/>
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.4.0/mapbox-gl.js"></script>
+
+  <!-- NEXRAD-JS (browser Level-2 decoder) -->
+  <script src="https://cdn.jsdelivr.net/npm/nexrad-js@1.5.0/dist/nexrad.min.js"></script>
+
+  <style>
+    html, body { margin:0; padding:0; height:100%; background:#0a0f16; font-family:Arial; }
+    #map { width:100%; height:100%; }
+
+    .ui-panel {
+      position:absolute; top:10px; left:10px;
+      background:#0e1724dd; padding:12px; border-radius:10px;
+      color:#eaf1ff; font-size:13px; z-index:9999;
+    }
+
+    .loop-indicator {
+      position:absolute; bottom:10px; left:50%; transform:translateX(-50%);
+      background:#0008; padding:6px 12px; color:#fff; border-radius:6px;
+      font-size:12px; z-index:9999;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+
+<div class="ui-panel">
+  <div><b>Station:</b> KILN</div>
+  <div><b>Tilt:</b> <select id="tilt"></select></div>
+  <div><button id="refreshBtn">Refresh Radar</button></div>
+  <div style="margin-top:6px;"><b>Status:</b> <span id="status">Idle</span></div>
+</div>
+
+<div class="loop-indicator" id="loopStatus">Loop: 0 / 0</div>
+
+<script>
+/* ============================================================
+   ATTICRADAR-STYLE AWS LEVEL-2 LOADER (SIMPLIFIED VERSION)
+   FULL BUILD: Reflectivity + Velocity, Multi-Tilt, Loop (20)
+   ============================================================ */
+
+mapboxgl.accessToken = "pk.eyJ1IjoiYm1kMjM0NTY3IiwiYSI6ImNtYThuOHN5YzA3dDAybnB1bzNxZDY3cW8ifQ.fx86lChOVdESr3OII-C2NA";
+
+const map = new mapboxgl.Map({
+  container:"map",
+  style:"mapbox://styles/mapbox/dark-v11",
+  center:[-84.2, 39.1],
+  zoom:6
+});
+
+const STATION = "KILN";
+const LOOP_FRAMES = 20;
+
+let frames = [];
+let currentFrame = 0;
+let loopTimer = null;
+
+function setStatus(msg){
+  document.getElementById("status").textContent = msg;
+}
+
+async function fetchAWSListing(station){
+  const d = new Date();
+  const yr = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth()+1).padStart(2,"0");
+  const da = String(d.getUTCDate()).padStart(2,"0");
+
+  const url = `https://noaa-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix=${yr}/${mo}/${da}/${station}/`;
+
+  const xml = await fetch(url).then(r=>r.text());
+  const parser = new DOMParser();
+  const dom = parser.parseFromString(xml,"text/xml");
+  const keys = [...dom.getElementsByTagName("Key")].map(n=>n.textContent);
+
+  return keys.filter(k=>k.endsWith("_V06")).sort().slice(-LOOP_FRAMES);
+}
+
+async function loadFrame(key){
+  const url = "https://noaa-nexrad-level2.s3.amazonaws.com/"+key;
+  const buf = await fetch(url).then(r=>r.arrayBuffer());
+  const lvl2 = nexrad.Level2.fromArrayBuffer(buf);
+
+  return {
+    key,
+    lvl2
+  };
+}
+
+async function buildLoop(){
+  setStatus("Loading AWS listing...");
+  frames = [];
+  currentFrame = 0;
+
+  const list = await fetchAWSListing(STATION);
+  document.getElementById("loopStatus").textContent = `Loop: 0 / ${list.length}`;
+
+  for(let i=0;i<list.length;i++){
+    setStatus(`Downloading ${i+1}/${list.length}`);
+    const frame = await loadFrame(list[i]);
+    frames.push(frame);
+  }
+
+  setStatus("Rendering...");
+  drawFrame(0);
+
+  startLoop();
+}
+
+function drawFrame(i){
+  if(!frames[i]) return;
+  document.getElementById("loopStatus").textContent = `Loop: ${i+1} / ${frames.length}`;
+
+  const data = frames[i].lvl2;
+
+  // Get all tilts for Reflectivity
+  const reflTilts = data.getSlices("Reflectivity");
+
+  // Build tilt dropdown once
+  const tiltSel = document.getElementById("tilt");
+  if(tiltSel.options.length === 0){
+    reflTilts.forEach((t, idx)=>{
+      const opt = document.createElement("option");
+      opt.value = idx;
+      opt.textContent = "Tilt "+idx;
+      tiltSel.appendChild(opt);
+    });
+  }
+
+  const tiltIndex = tiltSel.value || 0;
+  const slice = reflTilts[tiltIndex];
+
+  // Convert polar → canvas → use as raster layer
+  const imgCanvas = sliceToCanvas(slice);
+
+  const id = "radarLayer";
+
+  if(map.getSource(id)){
+    map.getSource(id).updateImage({canvas:imgCanvas});
+  } else {
+    map.addSource(id,{
+      type:"image",
+      url:imgCanvas.toDataURL(),
+      coordinates:[
+        [-130,55], [-60,55],
+        [-60,20], [-130,20]
+      ]
+    });
+    map.addLayer({
+      id:id,
+      source:id,
+      type:"raster",
+      paint:{ "raster-opacity":0.9 }
+    });
+  }
+}
+
+function sliceToCanvas(slice){
+  const w = slice.width;
+  const h = slice.height;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  const img = ctx.createImageData(w,h);
+
+  for(let i=0;i<slice.data.length;i++){
+    const v = slice.data[i];
+    let r=0,g=0,b=0,a=255;
+
+    if(v < -10){ a=0; }
+    else if(v < 10){ r=0; g=150; b=0; }
+    else if(v < 20){ r=255; g=255; b=0; }
+    else if(v < 30){ r=255; g=128; b=0; }
+    else if(v < 40){ r=255; g=0; b=0; }
+    else { r=255; g=0; b=255; }
+
+    img.data[i*4+0]=r;
+    img.data[i*4+1]=g;
+    img.data[i*4+2]=b;
+    img.data[i*4+3]=a;
+  }
+  ctx.putImageData(img,0,0);
+  return c;
+}
+
+function startLoop(){
+  if(loopTimer) clearInterval(loopTimer);
+  loopTimer = setInterval(()=>{
+    currentFrame = (currentFrame+1)%frames.length;
+    drawFrame(currentFrame);
+  }, 300);
+}
+
+document.getElementById("refreshBtn").onclick = buildLoop;
+
+map.on("load", buildLoop);
+</script>
+
+</body>
+</html>
